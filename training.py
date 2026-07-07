@@ -1,49 +1,52 @@
-"""Training loop for the White -> Black move prediction model.
-
-Wraps compiling, masking out padding from the loss/metric, and early
-stopping behind one call so the notebook only needs:
-
-    from training import train_model
-    history = train_model(model, train_ds, val_ds)
-
-Padding matters here because TextVectorization pads every sequence up to
-MAX_LEN with token id 0 -- most games are much shorter than 60 moves, so
-without masking, padding positions would dominate both the loss and any
-accuracy readout.
-"""
-
+from dataclasses import dataclass
 import tensorflow as tf
 from tensorflow import keras
+from typing import Literal
+
+PADDING_TOKEN = 0
 
 
-# --------------------------------------------------------------------------
-# CONFIG -- decision points for preliminary exploration.
-# --------------------------------------------------------------------------
-TRAIN_CONFIG = {
-    "learning_rate": 1e-3,
-
-    # Upper bound on epochs -- early stopping is expected to cut this short.
-    "epochs": 100,
-
-    # Epochs with no improvement on `monitor` before stopping. Try 3 (fast
-    # iteration) vs 8-10 (less risk of stopping on a noisy validation blip).
-    "patience": 5,
-
-    # "val_loss" (mode="min") or "val_masked_accuracy" (mode="max"). Loss is
-    # smoother epoch-to-epoch; accuracy is closer to what we actually care
-    # about but noisier on a small validation split.
-    "monitor": "val_loss",
-    "monitor_mode": "min",
-
+@dataclass
+class TrainConfig:
+    lr: float = 1e-3
+    epochs: int = 100
+    patience: int = 5
+    criterion: Literal["ce", "weighted_ce"] = "ce"
+    monitor: Literal["val_loss", "val_masked_accuracy"] = "val_loss"
     # Roll back to the best epoch's weights when stopping, rather than
     # keeping the (likely overfit) final epoch.
-    "restore_best_weights": True,
+    restore_best_weights: bool = True
 
-    # Token id that TextVectorization uses for padding (index 0 in the
-    # vocabulary is the empty string). Excluded from loss and accuracy so
-    # short games don't get a free ride from a mostly-padded target.
-    "pad_token_id": 0,
-}
+
+
+class PrefixWeightedCE(keras.losses.Loss):
+    def __init__(self, pad_token_id=0, gamma=0.9, name="prefix_weighted_ce"):
+        super().__init__(name=name)
+        self.pad_token_id = pad_token_id
+        self.gamma = gamma
+        self.cce = keras.losses.SparseCategoricalCrossentropy(
+            from_logits=True, reduction="none"
+        )
+
+    def call(self, y_true, y_pred):
+        y_true = tf.cast(y_true, tf.int32)
+        valid = tf.cast(tf.not_equal(y_true, self.pad_token_id), tf.float32)  # (B, T)
+
+        T = tf.shape(y_true)[1]
+        weights = (
+            tf.pow(self.gamma, tf.range(T, dtype=tf.float32))[tf.newaxis, :] * valid
+        )
+        weights = weights / (
+            tf.reduce_sum(weights, axis=1, keepdims=True) + 1e-8
+        )  # normalize per sequence
+
+        safe_y_true = tf.where(
+            valid > 0, y_true, tf.zeros_like(y_true)
+        )  # avoid invalid index at pad
+        per_token_loss = self.cce(safe_y_true, y_pred)  # (B, T)
+        return tf.reduce_sum(
+            per_token_loss * weights, axis=1
+        )  # (B,) -> Keras averages over batch
 
 
 # --------------------------------------------------------------------------
@@ -62,56 +65,58 @@ def masked_accuracy(pad_token_id=0):
     return metric
 
 
-def compile_model(model, config=TRAIN_CONFIG):
-    loss = keras.losses.SparseCategoricalCrossentropy(
-        from_logits=True, ignore_class=config["pad_token_id"]
-    )
-    model.compile(
-        optimizer=keras.optimizers.Adam(learning_rate=config["learning_rate"]),
-        loss=loss,
-        metrics=[masked_accuracy(config["pad_token_id"])],
-    )
-    return model
-
-
-# --------------------------------------------------------------------------
-# Training entry point.
-# --------------------------------------------------------------------------
-def train_model(model, train_ds, val_ds, config=TRAIN_CONFIG, checkpoint_path=None):
+def train_model(
+    model,
+    train_ds,
+    val_ds=None,
+    config: TrainConfig = TrainConfig(),
+    checkpoint_path=None,
+):
     """Compile `model` and fit it with early stopping.
 
     `checkpoint_path`, if given, saves the best-so-far weights to disk on
     top of the in-memory `restore_best_weights` behaviour -- useful for
-    recovering the best epoch after a Colab runtime disconnect.
-    """
-    compile_model(model, config)
+    recovering the best epoch after a Colab runtime disconnect."""
 
-    callbacks = [
-        keras.callbacks.EarlyStopping(
-            monitor=config["monitor"],
-            mode=config["monitor_mode"],
-            patience=config["patience"],
-            restore_best_weights=config["restore_best_weights"],
-        )
-    ]
-    if checkpoint_path is not None:
+    loss = keras.losses.SparseCategoricalCrossentropy(
+        from_logits=True, ignore_class=PADDING_TOKEN
+    )
+    model.compile(
+        optimizer=keras.optimizers.Adam(learning_rate=config.lr),
+        loss=loss,
+        metrics=[masked_accuracy(PADDING_TOKEN)],
+    )
+
+    callbacks = []
+    if val_ds is not None:
         callbacks.append(
-            keras.callbacks.ModelCheckpoint(
-                checkpoint_path,
-                monitor=config["monitor"],
-                mode=config["monitor_mode"],
-                save_best_only=True,
-                save_weights_only=True,
+            keras.callbacks.EarlyStopping(
+                monitor=config.monitor,
+                mode="min" if config.monitor == "val_loss" else "max",
+                patience=config.patience,
+                restore_best_weights=config.restore_best_weights,
             )
         )
+        if checkpoint_path is not None:
+            callbacks.append(
+                keras.callbacks.ModelCheckpoint(
+                    checkpoint_path,
+                    monitor=config.monitor,
+                    mode="min" if config.monitor == "val_loss" else "max",
+                    save_best_only=True,
+                    save_weights_only=True,
+                )
+            )
 
     return model.fit(
         train_ds,
         validation_data=val_ds,
-        epochs=config["epochs"],
+        epochs=config.epochs,
         callbacks=callbacks,
     )
 
+
+def run_sweep(model, train_ds, configs: list[TrainConfig])
 
 # --------------------------------------------------------------------------
 # Hyperparameter sweep.
@@ -133,12 +138,23 @@ def run_sweep(build_model_fn, trials, train_ds, val_ds, max_epochs=8, pad_token_
     results = []
     for trial in trials:
         model = build_model_fn(trial)
-        compile_model(model, {**TRAIN_CONFIG, "learning_rate": trial["learning_rate"], "pad_token_id": pad_token_id})
+        compile_model(
+            model,
+            {
+                **TRAIN_CONFIG,
+                "learning_rate": trial["learning_rate"],
+                "pad_token_id": pad_token_id,
+            },
+        )
 
         print(f"--- sweep trial: {trial['label']} ---")
-        history = model.fit(train_ds, validation_data=val_ds, epochs=max_epochs, verbose=2)
+        history = model.fit(
+            train_ds, validation_data=val_ds, epochs=max_epochs, verbose=2
+        )
 
-        results.append({"label": trial["label"], "trial": trial, "history": history.history})
+        results.append(
+            {"label": trial["label"], "trial": trial, "history": history.history}
+        )
 
     return results
 
@@ -157,7 +173,7 @@ def report_sweep(results, metric="loss"):
     for r in results:
         h = r["history"]
         epochs = range(1, len(h[metric]) + 1)
-        line, = plt.plot(epochs, h[metric], "--")
+        (line,) = plt.plot(epochs, h[metric], "--")
         plt.plot(epochs, h[f"val_{metric}"], color=line.get_color(), label=r["label"])
     plt.xlabel("epoch")
     plt.ylabel(metric)
@@ -172,31 +188,44 @@ def report_sweep(results, metric="loss"):
         val_curve = h[f"val_{metric}"]
         best_val = max(val_curve) if higher_is_better else min(val_curve)
         best_epoch = val_curve.index(best_val)
-        rows.append({
-            "label": r["label"],
-            "final_train": h[metric][-1],
-            "final_val": val_curve[-1],
-            "best_val": best_val,
-            # val got >5% worse than its best after the fact -- overfitting sign.
-            "overfitting": (val_curve[-1] > best_val * 1.05) if not higher_is_better
-            else (val_curve[-1] < best_val * 0.95),
-            # best epoch was the very last one -- curve may not have plateaued.
-            "still_improving": best_epoch == len(val_curve) - 1,
-        })
+        rows.append(
+            {
+                "label": r["label"],
+                "final_train": h[metric][-1],
+                "final_val": val_curve[-1],
+                "best_val": best_val,
+                # val got >5% worse than its best after the fact -- overfitting sign.
+                "overfitting": (
+                    (val_curve[-1] > best_val * 1.05)
+                    if not higher_is_better
+                    else (val_curve[-1] < best_val * 0.95)
+                ),
+                # best epoch was the very last one -- curve may not have plateaued.
+                "still_improving": best_epoch == len(val_curve) - 1,
+            }
+        )
 
     rows.sort(key=lambda row: row["best_val"], reverse=higher_is_better)
 
     header = f"{'label':<24}{'final_train':>12}{'final_val':>12}{'best_val':>12}"
     print(header)
     for row in rows:
-        print(f"{row['label']:<24}{row['final_train']:>12.4f}{row['final_val']:>12.4f}{row['best_val']:>12.4f}")
+        print(
+            f"{row['label']:<24}{row['final_train']:>12.4f}{row['final_val']:>12.4f}{row['best_val']:>12.4f}"
+        )
 
-    print(f"\nBest by {metric}: {rows[0]['label']} (best_val={rows[0]['best_val']:.4f})")
+    print(
+        f"\nBest by {metric}: {rows[0]['label']} (best_val={rows[0]['best_val']:.4f})"
+    )
     for row in rows:
         if row["overfitting"]:
-            print(f"  - {row['label']}: val {metric} worsened after its best epoch -- watch for overfitting.")
+            print(
+                f"  - {row['label']}: val {metric} worsened after its best epoch -- watch for overfitting."
+            )
         if row["still_improving"]:
-            print(f"  - {row['label']}: still improving at the last epoch -- try more epochs before ruling it out.")
+            print(
+                f"  - {row['label']}: still improving at the last epoch -- try more epochs before ruling it out."
+            )
 
     return rows
 
@@ -212,8 +241,12 @@ def main():
     white_vocab_size, black_vocab_size, max_len = 4363, 5115, 60
 
     def random_dataset(n):
-        x = tf.random.uniform((n, max_len), minval=0, maxval=white_vocab_size, dtype=tf.int32)
-        y = tf.random.uniform((n, max_len), minval=0, maxval=black_vocab_size, dtype=tf.int32)
+        x = tf.random.uniform(
+            (n, max_len), minval=0, maxval=white_vocab_size, dtype=tf.int32
+        )
+        y = tf.random.uniform(
+            (n, max_len), minval=0, maxval=black_vocab_size, dtype=tf.int32
+        )
         return tf.data.Dataset.from_tensor_slices((x, y)).batch(32)
 
     train_ds = random_dataset(256)
@@ -226,7 +259,12 @@ def main():
     print("History keys:", list(history.history.keys()))
 
     def build_model_fn(trial):
-        return build_model(white_vocab_size, black_vocab_size, max_len, {**CONFIG, "num_layers": trial["num_layers"]})
+        return build_model(
+            white_vocab_size,
+            black_vocab_size,
+            max_len,
+            {**CONFIG, "num_layers": trial["num_layers"]},
+        )
 
     trials = [
         {"label": "1-layer, lr=1e-3", "num_layers": 1, "learning_rate": 1e-3},
