@@ -65,6 +65,31 @@ def masked_accuracy(pad_token_id=0):
     return metric
 
 
+class LinearWarmup(keras.callbacks.Callback):
+    """Ramps the optimizer's LR linearly from ~0 to `peak_lr` over the first
+    `warmup_steps` training batches, then leaves the LR alone.
+
+    Step-level (not epoch-level) because warmup is usually meant to last a
+    fraction of the first epoch, not several whole epochs. Designed to hand
+    off to ReduceLROnPlateau: once warmup finishes this callback goes
+    dormant, so the plateau callback is free to own the LR from then on.
+    """
+
+    def __init__(self, peak_lr, warmup_steps):
+        super().__init__()
+        self.peak_lr = peak_lr
+        self.warmup_steps = warmup_steps
+        self.step = 0
+
+    def on_train_batch_begin(self, batch, logs=None):
+        if self.step >= self.warmup_steps:
+            return
+        self.step += 1
+        self.model.optimizer.learning_rate.assign(
+            self.peak_lr * self.step / self.warmup_steps
+        )
+
+
 def train_model(
     model,
     train_ds,
@@ -87,14 +112,25 @@ def train_model(
         metrics=[masked_accuracy(PADDING_TOKEN)],
     )
 
+    # callbacks = [LinearWarmup(peak_lr=config.lr, warmup_steps=warmup_steps)]
     callbacks = []
     if val_ds is not None:
+        mode = "min" if config.monitor == "val_loss" else "max"
         callbacks.append(
             keras.callbacks.EarlyStopping(
                 monitor=config.monitor,
-                mode="min" if config.monitor == "val_loss" else "max",
+                mode=mode,
                 patience=config.patience,
                 restore_best_weights=config.restore_best_weights,
+            )
+        )
+        callbacks.append(
+            keras.callbacks.ReduceLROnPlateau(
+                monitor=config.monitor,
+                mode=mode,
+                factor=0.5,  # worth tuning: 0.5 halves LR each time; 0.1-0.3 is more aggressive
+                patience=max(1, config.patience-3),
+                min_lr=1e-6,
             )
         )
         if checkpoint_path is not None:
@@ -102,21 +138,66 @@ def train_model(
                 keras.callbacks.ModelCheckpoint(
                     checkpoint_path,
                     monitor=config.monitor,
-                    mode="min" if config.monitor == "val_loss" else "max",
+                    mode=mode,
                     save_best_only=True,
-                    save_weights_only=True,
+                    save_weights_only=False,
                 )
             )
 
-    return model.fit(
+    history = model.fit(
         train_ds,
         validation_data=val_ds,
         epochs=config.epochs,
         callbacks=callbacks,
     )
+    if checkpoint_path is not None:
+        model.save(checkpoint_path)  # final save -- guarantees a file even if no val_ds/checkpoint cb fired
+
+    return history
 
 
-def run_sweep(model, train_ds, configs: list[TrainConfig])
+def plot_history(history, metrics=("loss", "masked_accuracy")):
+    """Plot train/val curves for a single train_model() run.
+
+    Accepts either the History object train_model() returns or its
+    `.history` dict directly. Also plots the learning-rate trace
+    (log scale) if a scheduler/ReduceLROnPlateau logged one.
+    """
+    import matplotlib.pyplot as plt
+
+    h = history.history if hasattr(history, "history") else history
+    metrics = [m for m in metrics if m in h]
+    show_lr = "learning_rate" in h
+
+    n_plots = len(metrics) + (1 if show_lr else 0)
+    fig, axes = plt.subplots(1, n_plots, figsize=(6 * n_plots, 4))
+    axes = [axes] if n_plots == 1 else axes
+
+    for ax, metric in zip(axes, metrics):
+        epochs = range(1, len(h[metric]) + 1)
+        ax.plot(epochs, h[metric], "--", label="train")
+        val_key = f"val_{metric}"
+        if val_key in h:
+            ax.plot(epochs, h[val_key], label="val")
+        ax.set_xlabel("epoch")
+        ax.set_ylabel(metric)
+        ax.set_title(metric)
+        ax.legend()
+        ax.grid(True)
+
+    if show_lr:
+        ax = axes[-1]
+        epochs = range(1, len(h["learning_rate"]) + 1)
+        ax.plot(epochs, h["learning_rate"])
+        ax.set_xlabel("epoch")
+        ax.set_ylabel("learning_rate")
+        ax.set_yscale("log")
+        ax.set_title("learning rate")
+        ax.grid(True)
+
+    fig.tight_layout()
+    plt.show()
+
 
 # --------------------------------------------------------------------------
 # Hyperparameter sweep.
