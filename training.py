@@ -1,18 +1,27 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 import tensorflow as tf
 from tensorflow import keras
 from typing import Literal
+import numpy as np
+import matplotlib.pyplot as plt
+from collections import defaultdict
+from network import EncoderConfig, build_model
 
+# Token id that TextVectorization uses for padding (index 0 in the
+# vocabulary is the empty string). Excluded from loss and accuracy so
+# short games don't get a free ride from a mostly-padded target.
 PADDING_TOKEN = 0
 
 
 @dataclass
 class TrainConfig:
     lr: float = 1e-3
+    weight_decay: float = 1e-4
+    label_smoothing: float = 0.0
     epochs: int = 100
     patience: int = 5
-    criterion: Literal["ce", "weighted_ce"] = "ce"
-    monitor: Literal["val_loss", "val_masked_accuracy"] = "val_loss"
+    criterion: Literal["ce", "weighted_ce", "survival_ce"] = "ce"
+    monitor: Literal["val_loss", "val_masked_accuracy", "val_survival_length"] = "val_survival_length"
     # Roll back to the best epoch's weights when stopping, rather than
     # keeping the (likely overfit) final epoch.
     restore_best_weights: bool = True
@@ -48,7 +57,38 @@ class PrefixWeightedCE(keras.losses.Loss):
             per_token_loss * weights, axis=1
         )  # (B,) -> Keras averages over batch
 
+class SurvivalWeightedCE(keras.losses.Loss):
+    def __init__(self, pad_token_id=0, uniform_floor=0.1, label_smoothing=0.0,
+                 name="survival_weighted_ce"):
+        super().__init__(name=name)
+        self.pad   = pad_token_id
+        self.floor = uniform_floor
+        self.ls    = label_smoothing        # 0.0 => plain survival-weighted CE
 
+    def call(self, y_true, y_pred):
+        y_true = tf.cast(y_true, tf.int32)
+        valid  = tf.cast(tf.not_equal(y_true, self.pad), tf.float32)          # (B, T)
+
+        log_probs = tf.nn.log_softmax(y_pred, axis=-1)                        # (B, T, V)
+        V = tf.cast(tf.shape(log_probs)[-1], tf.float32)
+
+        safe_y    = tf.where(valid > 0, y_true, tf.zeros_like(y_true))        # (B, T)
+        true_logp = tf.gather(log_probs, safe_y, batch_dims=2, axis=-1)       # (B, T) = log p(true)
+
+        # ---- weights: HARD true-token prob, deliberately smoothing-free ----
+        p_correct = tf.exp(true_logp) * valid + (1.0 - valid)                 # pads -> 1
+        surv = tf.math.cumprod(p_correct, axis=1, exclusive=True)             # prod_{j<i} p_j ; w_0=1
+        surv = tf.stop_gradient(surv)                                         # weights are constants
+        w = (surv + self.floor) * valid
+
+        # ---- descended term: smoothed CE (or plain CE when ls == 0) --------
+        if self.ls > 0.0:
+            uniform = tf.reduce_sum(log_probs, axis=-1) / V                   # (B, T)
+            ce = -((1.0 - self.ls) * true_logp + self.ls * uniform)
+        else:
+            ce = -true_logp
+
+        return tf.reduce_sum(ce * w) / (tf.reduce_sum(w) + 1e-8)
 # --------------------------------------------------------------------------
 # Loss / metric that ignore padding positions.
 # --------------------------------------------------------------------------
@@ -64,31 +104,17 @@ def masked_accuracy(pad_token_id=0):
     metric.__name__ = "masked_accuracy"
     return metric
 
-
-class LinearWarmup(keras.callbacks.Callback):
-    """Ramps the optimizer's LR linearly from ~0 to `peak_lr` over the first
-    `warmup_steps` training batches, then leaves the LR alone.
-
-    Step-level (not epoch-level) because warmup is usually meant to last a
-    fraction of the first epoch, not several whole epochs. Designed to hand
-    off to ReduceLROnPlateau: once warmup finishes this callback goes
-    dormant, so the plateau callback is free to own the LR from then on.
-    """
-
-    def __init__(self, peak_lr, warmup_steps):
-        super().__init__()
-        self.peak_lr = peak_lr
-        self.warmup_steps = warmup_steps
-        self.step = 0
-
-    def on_train_batch_begin(self, batch, logs=None):
-        if self.step >= self.warmup_steps:
-            return
-        self.step += 1
-        self.model.optimizer.learning_rate.assign(
-            self.peak_lr * self.step / self.warmup_steps
-        )
-
+def survival_length(pad_token_id=0):
+    """Mean correct-prefix length (survival AUC proxy), excluding pads."""
+    def metric(y_true, y_pred):
+        y_true  = tf.cast(y_true, tf.int64)
+        valid   = tf.not_equal(y_true, pad_token_id)                  # (B, T)
+        preds   = tf.argmax(y_pred, axis=-1)                          # (B, T)
+        correct = tf.cast(tf.logical_and(tf.equal(preds, y_true), valid), tf.float32)
+        run     = tf.math.cumprod(correct, axis=1)                    # 1..until first miss, then 0
+        return tf.reduce_sum(run, axis=1)                             # (B,) prefix length per sample
+    metric.__name__ = "survival_length"
+    return metric
 
 def train_model(
     model,
@@ -103,13 +129,21 @@ def train_model(
     top of the in-memory `restore_best_weights` behaviour -- useful for
     recovering the best epoch after a Colab runtime disconnect."""
 
-    loss = keras.losses.SparseCategoricalCrossentropy(
-        from_logits=True, ignore_class=PADDING_TOKEN
-    )
+    if config.criterion =="ce":
+        loss = keras.losses.SparseCategoricalCrossentropy(
+            from_logits=True, ignore_class=PADDING_TOKEN
+        )
+    elif config.criterion == "survival_ce":
+        loss = SurvivalWeightedCE(pad_token_id=PADDING_TOKEN, label_smoothing=config.label_smoothing)
+    else:
+        loss = PrefixWeightedCE(pad_token_id=PADDING_TOKEN)
+
     model.compile(
-        optimizer=keras.optimizers.Adam(learning_rate=config.lr),
+        optimizer=keras.optimizers.Adam(
+            learning_rate=config.lr, weight_decay=config.weight_decay
+        ),
         loss=loss,
-        metrics=[masked_accuracy(PADDING_TOKEN)],
+        metrics=[masked_accuracy(PADDING_TOKEN), survival_length(PADDING_TOKEN)],
     )
 
     # callbacks = [LinearWarmup(peak_lr=config.lr, warmup_steps=warmup_steps)]
@@ -120,7 +154,8 @@ def train_model(
             keras.callbacks.EarlyStopping(
                 monitor=config.monitor,
                 mode=mode,
-                patience=config.patience,
+                # patience=config.patience,
+                patience=14,
                 restore_best_weights=config.restore_best_weights,
             )
         )
@@ -129,7 +164,8 @@ def train_model(
                 monitor=config.monitor,
                 mode=mode,
                 factor=0.5,  # worth tuning: 0.5 halves LR each time; 0.1-0.3 is more aggressive
-                patience=max(1, config.patience-3),
+                # patience=max(1, config.patience-3),
+                patience=6,
                 min_lr=1e-6,
             )
         )
@@ -154,6 +190,50 @@ def train_model(
         model.save(checkpoint_path)  # final save -- guarantees a file even if no val_ds/checkpoint cb fired
 
     return history
+
+
+def sweep(config_overrides: list[tuple[str,dict]], train_ds, val_ds=None, ckpt_dir="checkpoints"):
+    results = []
+    for i, (label, override) in enumerate(config_overrides):
+        keras.backend.clear_session()            # don't let graphs from prior runs pile up
+        # if seed is not None:
+        #     tf.random.set_seed(seed)             # same init across configs -> fairer comparison
+        enc_names = {f.name for f in fields(EncoderConfig)}
+        trn_names = {f.name for f in fields(TrainConfig)}
+        enc_over = {k: v for k, v in override.items() if k in enc_names}
+        trn_over = {k: v for k, v in override.items() if k in trn_names}
+        encoder_config = EncoderConfig(**enc_over)
+        train_config = TrainConfig(**trn_over)
+
+        model = build_model(encoder_config)
+        n_params = int(sum(np.prod(v.shape) for v in model.trainable_variables))
+
+        print(f"\n{'='*70}\n[run {i+1}/{len(config_overrides)}] {label}")
+        print(f"  trainable params: {n_params:,}")
+
+        ckpt_path = os.path.join(ckpt_dir, f"run{i+1}_{label}.keras")
+        history = train_model(model, train_ds, val_ds, train_config, checkpoint_path=ckpt_path)
+        h = history.history
+
+        monitor = train_config.monitor
+        mode = "min" if monitor == "val_loss" else "max"
+        key = monitor if monitor in h else monitor.replace("val_", "")  # fallback if no val_ds
+        scores = h[key]
+        best_epoch = int(np.argmin(scores) if mode == "min" else np.argmax(scores))
+        best_score = float(scores[best_epoch])
+        results.append({
+            "override": override,
+            "label": label,
+            "param_count": n_params,
+            "history": h,
+            "monitor": monitor,
+            "monitor_key": key,
+            "mode": mode,
+            "best_epoch": best_epoch,
+            "best_score": best_score,
+        })
+
+    return results
 
 
 def plot_history(history, metrics=("loss", "masked_accuracy")):
@@ -199,161 +279,75 @@ def plot_history(history, metrics=("loss", "masked_accuracy")):
     plt.show()
 
 
-# --------------------------------------------------------------------------
-# Hyperparameter sweep.
-#
-# Unlike `train_model`, this trains every trial for a fixed, small number
-# of epochs -- no early stopping -- purely to compare loss/accuracy curves
-# across candidate hyperparameters before committing to a full run.
-# --------------------------------------------------------------------------
-def run_sweep(build_model_fn, trials, train_ds, val_ds, max_epochs=8, pad_token_id=0):
-    """Train one model per trial for `max_epochs` and collect its history.
+def summarize_sweep(results, save_prefix=None):
+    if not results:
+        print("no results to summarize")
+        return
 
-    build_model_fn(trial) -> uncompiled keras.Model
-        Caller-supplied, so this file stays independent of network.py's
-        exact CONFIG shape (e.g. `lambda t: build_model(W, B, L, {**CONFIG, **t})`).
-    trials: list of dicts, each needs a "label" (for plotting/printing) and
-        a "learning_rate" (used to compile); any other keys are whatever
-        build_model_fn expects.
-    """
-    results = []
-    for trial in trials:
-        model = build_model_fn(trial)
-        compile_model(
-            model,
-            {
-                **TRAIN_CONFIG,
-                "learning_rate": trial["learning_rate"],
-                "pad_token_id": pad_token_id,
-            },
-        )
+    monitor = results[0]["monitor"]
+    key = results[0]["monitor_key"]
+    higher_better = results[0]["mode"] == "max"
+    ranked = sorted(results, key=lambda r: r["best_score"], reverse=higher_better)
 
-        print(f"--- sweep trial: {trial['label']} ---")
-        history = model.fit(
-            train_ds, validation_data=val_ds, epochs=max_epochs, verbose=2
-        )
+    # ---- ranked table -----------------------------------------------------
+    print(f"\n{'='*80}")
+    print(f"Ranked by best {key}  ({'higher' if higher_better else 'lower'} is better)")
+    print('='*80)
+    print(f"{'#':<4}{'best '+key:<22}{'epoch':<7}{'params':<12}config")
+    for rank, r in enumerate(ranked, 1):
+        print(f"{rank:<4}{r['best_score']:<22.4f}{r['best_epoch']+1:<7}"
+              f"{r['param_count']:<12,}{r['label']}")
 
-        results.append(
-            {"label": trial["label"], "trial": trial, "history": history.history}
-        )
+    # ---- overview plots ---------------------------------------------------
+    fig, axes = plt.subplots(1, 3, figsize=(18, 5))
 
-    return results
-
-
-def report_sweep(results, metric="loss"):
-    """Plot train/val `metric` curves for every trial and print a summary.
-
-    Returns the summary rows (one dict per trial) in case the notebook
-    wants to inspect them further.
-    """
-    import matplotlib.pyplot as plt
-
-    higher_is_better = "accuracy" in metric
-
-    plt.figure(figsize=(7, 4))
+    # A) learning curves
+    ax = axes[0]
     for r in results:
-        h = r["history"]
-        epochs = range(1, len(h[metric]) + 1)
-        (line,) = plt.plot(epochs, h[metric], "--")
-        plt.plot(epochs, h[f"val_{metric}"], color=line.get_color(), label=r["label"])
-    plt.xlabel("epoch")
-    plt.ylabel(metric)
-    plt.title(f"Sweep comparison ({metric}) -- dashed = train, solid = val")
-    plt.legend()
-    plt.grid(True)
+        ys = r["history"].get(key, [])
+        ax.plot(range(1, len(ys) + 1), ys, marker=".", label=r["label"])
+    ax.set(title=f"{key} per epoch", xlabel="epoch", ylabel=key)
+    ax.legend(fontsize=6); ax.grid(alpha=0.3)
+
+    # B) ranked best score (best on top)
+    ax = axes[1]
+    ax.barh(range(len(ranked)), [r["best_score"] for r in ranked])
+    ax.set_yticks(range(len(ranked)))
+    ax.set_yticklabels([r["label"] for r in ranked], fontsize=6)
+    ax.invert_yaxis()
+    ax.set(title=f"best {key}", xlabel=key); ax.grid(alpha=0.3, axis="x")
+
+    # C) efficiency frontier: params vs score
+    ax = axes[2]
+    ax.scatter([r["param_count"] for r in results],
+               [r["best_score"] for r in results])
+    for r in results:
+        ax.annotate(r["label"], (r["param_count"], r["best_score"]),
+                    fontsize=6, alpha=0.7)
+    ax.set(title="params vs best score", xlabel="trainable params", ylabel=key)
+    ax.grid(alpha=0.3)
+
+    plt.tight_layout()
+    if save_prefix:
+        plt.savefig(f"{save_prefix}_overview.png", dpi=120, bbox_inches="tight")
     plt.show()
 
-    rows = []
-    for r in results:
-        h = r["history"]
-        val_curve = h[f"val_{metric}"]
-        best_val = max(val_curve) if higher_is_better else min(val_curve)
-        best_epoch = val_curve.index(best_val)
-        rows.append(
-            {
-                "label": r["label"],
-                "final_train": h[metric][-1],
-                "final_val": val_curve[-1],
-                "best_val": best_val,
-                # val got >5% worse than its best after the fact -- overfitting sign.
-                "overfitting": (
-                    (val_curve[-1] > best_val * 1.05)
-                    if not higher_is_better
-                    else (val_curve[-1] < best_val * 0.95)
-                ),
-                # best epoch was the very last one -- curve may not have plateaued.
-                "still_improving": best_epoch == len(val_curve) - 1,
-            }
-        )
-
-    rows.sort(key=lambda row: row["best_val"], reverse=higher_is_better)
-
-    header = f"{'label':<24}{'final_train':>12}{'final_val':>12}{'best_val':>12}"
-    print(header)
-    for row in rows:
-        print(
-            f"{row['label']:<24}{row['final_train']:>12.4f}{row['final_val']:>12.4f}{row['best_val']:>12.4f}"
-        )
-
-    print(
-        f"\nBest by {metric}: {rows[0]['label']} (best_val={rows[0]['best_val']:.4f})"
-    )
-    for row in rows:
-        if row["overfitting"]:
-            print(
-                f"  - {row['label']}: val {metric} worsened after its best epoch -- watch for overfitting."
-            )
-        if row["still_improving"]:
-            print(
-                f"  - {row['label']}: still improving at the last epoch -- try more epochs before ruling it out."
-            )
-
-    return rows
-
-
-# --------------------------------------------------------------------------
-# Quick sanity check on synthetic data: confirms compile/fit/early-stopping
-# and the sweep utilities work end to end without needing the real chess
-# dataset.
-# --------------------------------------------------------------------------
-def main():
-    from network import build_model, CONFIG
-
-    white_vocab_size, black_vocab_size, max_len = 4363, 5115, 60
-
-    def random_dataset(n):
-        x = tf.random.uniform(
-            (n, max_len), minval=0, maxval=white_vocab_size, dtype=tf.int32
-        )
-        y = tf.random.uniform(
-            (n, max_len), minval=0, maxval=black_vocab_size, dtype=tf.int32
-        )
-        return tf.data.Dataset.from_tensor_slices((x, y)).batch(32)
-
-    train_ds = random_dataset(256)
-    val_ds = random_dataset(64)
-
-    model = build_model(white_vocab_size, black_vocab_size, max_len)
-    config = dict(TRAIN_CONFIG, epochs=3, patience=1)
-    history = train_model(model, train_ds, val_ds, config=config)
-    print("Ran epochs:", len(history.history["loss"]))
-    print("History keys:", list(history.history.keys()))
-
-    def build_model_fn(trial):
-        return build_model(
-            white_vocab_size,
-            black_vocab_size,
-            max_len,
-            {**CONFIG, "num_layers": trial["num_layers"]},
-        )
-
-    trials = [
-        {"label": "1-layer, lr=1e-3", "num_layers": 1, "learning_rate": 1e-3},
-        {"label": "3-layer, lr=1e-3", "num_layers": 3, "learning_rate": 1e-3},
-    ]
-    results = run_sweep(build_model_fn, trials, train_ds, val_ds, max_epochs=3)
-    report_sweep(results, metric="loss")
-
-
-if __name__ == "__main__":
-    main()
+    # ---- marginal effect of each swept hyperparameter ---------------------
+    swept_keys = sorted({k for r in results for k in r["override"]})
+    printed_header = False
+    for k in swept_keys:
+        groups = defaultdict(list)
+        for r in results:
+            if k in r["override"]:
+                groups[r["override"][k]].append(r["best_score"])
+        if len(groups) < 2:
+            continue  # only one value tried -> nothing to compare
+        if not printed_header:
+            print(f"\n{'='*80}\nMarginal effect per hyperparameter (mean best {key})")
+            print("NOTE: confounded when several hyperparameters vary at once — "
+                  "treat as a hint, not a clean ablation.\n" + '='*80)
+            printed_header = True
+        print(f"\n{k}:")
+        for val, sc in sorted(groups.items(), key=lambda kv: np.mean(kv[1]),
+                              reverse=higher_better):
+            print(f"  {val!r:<12} mean={np.mean(sc):.4f}  max={np.max(sc):.4f}  (n={len(sc)})")

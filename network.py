@@ -4,6 +4,11 @@ from tensorflow import keras
 from tensorflow.keras import layers
 from typing import Literal
 
+# Token id that TextVectorization uses for padding (index 0 in the
+# vocabulary is the empty string). Excluded from loss and accuracy so
+# short games don't get a free ride from a mostly-padded target.
+PADDING_TOKEN = 0
+
 
 @dataclass
 class EncoderConfig:
@@ -28,7 +33,7 @@ class EncoderConfig:
     #        more params, mainly useful if the single head underfits.
     head_type: Literal["single", "mlp"] = "single"
 
-    activation_fn: Literal["relu"] = "relu"
+    activation_fn: Literal["relu", "gelu", "swish"] = "gelu"
     dropout_rate: float = 0.1
 
 
@@ -123,20 +128,24 @@ class TransformerEncoderBlock(layers.Layer):
         return x
 
 
+
+
+white_vocab_size = len(white_vectorizer.get_vocabulary())
+black_vocab_size = len(black_vectorizer.get_vocabulary())
 def build_model(
-    white_vocab_size, black_vocab_size, max_len, config: EncoderConfig = EncoderConfig()
+    config: EncoderConfig = EncoderConfig()
 ):
     def build_padding_mask(token_ids):
         """(B, T, T) mask: True where a key position may be attended to (non-pad)."""
-        keep = tf.not_equal(token_ids, 0)  # (B, T), True = real token
+        keep = tf.not_equal(token_ids, PADDING_TOKEN)  # (B, T), True = real token
         return keep[:, tf.newaxis, :]  # broadcasts over the query dimension
 
-    white_ids = keras.Input(shape=(max_len,), dtype="int32", name="white_ids")
+    white_ids = keras.Input(shape=(MAX_LEN,), dtype="int32", name="white_ids")
     x = layers.Embedding(white_vocab_size, config.d_model, name="white_embedding")(
         white_ids
     )
     x = AddPositionalEncoding(
-        max_len,
+        MAX_LEN,
         config.d_model,
         mode=config.positional_encoding,
         name="position_encoding",
@@ -165,27 +174,3 @@ def build_model(
         inputs=white_ids, outputs=logits, name="white_to_black_transformer"
     )
 
-
-# --------------------------------------------------------------------------
-# Quick sanity check: build with the notebook's actual vocab sizes and
-# report the trainable parameter count against the 6M budget.
-# --------------------------------------------------------------------------
-def main():
-    # From the notebook's TextVectorization.adapt() output -- update if the
-    # vocab changes (e.g. different max_tokens or preprocessing).
-    white_vocab_size = 4363
-    black_vocab_size = 5115
-    max_len = 60
-
-    model = build_model(white_vocab_size, black_vocab_size, max_len)
-    model.summary()
-
-    total_params = sum(tf.size(w).numpy() for w in model.trainable_weights)
-    print(f"\nTrainable parameters: {total_params:,} (budget: 6,000,000)")
-    assert (
-        total_params < 6_000_000
-    ), "Over the 6M parameter budget -- shrink d_model/num_layers/ff_mult."
-
-
-if __name__ == "__main__":
-    main()
