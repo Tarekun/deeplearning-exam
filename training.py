@@ -1,11 +1,12 @@
 from dataclasses import dataclass, fields
 import tensorflow as tf
-from tensorflow import keras
+import keras
 from typing import Literal
 import numpy as np
 import matplotlib.pyplot as plt
 from collections import defaultdict
-from network import EncoderConfig, build_model
+import os
+from network import *
 
 # Token id that TextVectorization uses for padding (index 0 in the
 # vocabulary is the empty string). Excluded from loss and accuracy so
@@ -19,8 +20,8 @@ class TrainConfig:
     weight_decay: float = 1e-4
     label_smoothing: float = 0.0
     epochs: int = 100
-    patience: int = 5
-    criterion: Literal["ce", "weighted_ce", "survival_ce"] = "ce"
+    patience: int = 10
+    criterion: Literal["ce", "weighted_ce", "survival_ce"] = "survival_ce"
     monitor: Literal["val_loss", "val_masked_accuracy", "val_survival_length"] = "val_survival_length"
     # Roll back to the best epoch's weights when stopping, rather than
     # keeping the (likely overfit) final epoch.
@@ -198,21 +199,29 @@ def sweep(config_overrides: list[tuple[str,dict]], train_ds, val_ds=None, ckpt_d
         keras.backend.clear_session()            # don't let graphs from prior runs pile up
         # if seed is not None:
         #     tf.random.set_seed(seed)             # same init across configs -> fairer comparison
-        enc_names = {f.name for f in fields(EncoderConfig)}
+        enc_names = {f.name for f in fields(Seq2SeqConfig)}
         trn_names = {f.name for f in fields(TrainConfig)}
         enc_over = {k: v for k, v in override.items() if k in enc_names}
         trn_over = {k: v for k, v in override.items() if k in trn_names}
-        encoder_config = EncoderConfig(**enc_over)
+        encoder_config = Seq2SeqConfig(**enc_over)
         train_config = TrainConfig(**trn_over)
 
-        model = build_model(encoder_config)
+        # model = build_model(encoder_config)
+        model, s2s_encoder, s2s_decoder, BOS_ID = build_seq2seq_model(
+            white_vocab_size=len(white_vectorizer.get_vocabulary()),
+            black_vocab_size=len(black_vectorizer.get_vocabulary()),
+            config=encoder_config
+        )
+        train_ds_s2s = make_seq2seq_dataset(train_df, BOS_ID, shuffle=True)
+        val_ds_s2s   = make_seq2seq_dataset(val_df,   BOS_ID, shuffle=False)
         n_params = int(sum(np.prod(v.shape) for v in model.trainable_variables))
 
         print(f"\n{'='*70}\n[run {i+1}/{len(config_overrides)}] {label}")
         print(f"  trainable params: {n_params:,}")
 
         ckpt_path = os.path.join(ckpt_dir, f"run{i+1}_{label}.keras")
-        history = train_model(model, train_ds, val_ds, train_config, checkpoint_path=ckpt_path)
+        # history = train_model(model, train_ds, val_ds, train_config, checkpoint_path=ckpt_path)
+        history = train_model(model, train_ds_s2s, val_ds_s2s, train_config, checkpoint_path=ckpt_path)
         h = history.history
 
         monitor = train_config.monitor

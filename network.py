@@ -1,176 +1,252 @@
 from dataclasses import dataclass
 import tensorflow as tf
-from tensorflow import keras
-from tensorflow.keras import layers
+import keras
+from keras import layers
 from typing import Literal
 
-# Token id that TextVectorization uses for padding (index 0 in the
-# vocabulary is the empty string). Excluded from loss and accuracy so
-# short games don't get a free ride from a mostly-padded target.
-PADDING_TOKEN = 0
+BOS_OFFSET = 1  # decoder-input vocabulary = black vocab + 1 extra id for BOS
+MAX_LEN = 60
+BATCH_SIZE = 64
 
 
 @dataclass
-class EncoderConfig:
-    # Model width. Dominant cost is EMBEDDING x VOCAB, not this -- see the
-    # param breakdown printed by main(). Try 64 / 96 / 128.
-    d_model: int = 128
-    # Depth of the encoder stack. Try 2 / 3 / 4.
-    num_layers: int = 4
-    # Attention heads per layer. Must divide d_model evenly.
-    num_heads: int = 4
-    # Feed-forward inner width, expressed as a multiplier of d_model.
-    # Try 2x (cheap) vs 4x (standard Transformer default).
+class Seq2SeqConfig:
+    d_model: int = 160
+    num_encoder_layers: int = 5
+    num_decoder_layers: int = 5
+    num_heads: int = 8
     ff_mult: int = 4
-    # "pre" = LayerNorm before attention/FFN (usually trains more stably).
-    # "post" = LayerNorm after (original Transformer paper).
-    norm_placement: Literal["pre", "post"] = "pre"
-    # "learned": a trainable Embedding(max_len, d_model) added to the tokens.
-    # "sinusoidal": fixed, parameter-free position signal.
-    positional_encoding: Literal["learned", "sinusoidal"] = "learned"
-    # "single": one Dense(black_vocab) head.
-    # "mlp": Dense(d_model) + ReLU + Dense(black_vocab) -- more capacity,
-    #        more params, mainly useful if the single head underfits.
-    head_type: Literal["single", "mlp"] = "single"
-
-    activation_fn: Literal["relu", "gelu", "swish"] = "gelu"
     dropout_rate: float = 0.1
+    activation_fn: Literal["relu", "gelu", "swish"] = "gelu"
+    # Tie decoder input embedding with the output projection (transpose).
+    # Standard practice; needed to stay under 6M at d_model >= 160.
+    tie_target_embedding: bool = True
 
 
-class AddPositionalEncoding(layers.Layer):
-    """Adds a per-position signal to the token embeddings.
+@keras.utils.register_keras_serializable(package="chess")
+class KeyPaddingMask(layers.Layer):
+    """(B, T) ids -> (B, 1, T) mask: True = real (non-pad) KEY position.
 
-    Kept as a single layer (rather than composing ops on symbolic tensors
-    directly) so the batch dimension stays dynamic in the functional graph.
-    """
+    A registered layer (not a Lambda) so the saved .keras file deserializes
+    in a fresh Colab session — required for the gdown deliverable."""
 
-    def __init__(self, max_len, d_model, mode, **kwargs):
+    def call(self, token_ids):
+        return tf.not_equal(token_ids, PADDING_TOKEN)[:, tf.newaxis, :]
+
+
+@keras.utils.register_keras_serializable(package="chess")
+class LearnedPositionalEncoding(layers.Layer):
+    def __init__(self, max_len, d_model, **kwargs):
         super().__init__(**kwargs)
-        self.max_len = max_len
-        self.d_model = d_model
-        self.mode = mode
-        if mode == "learned":
-            self.pos_embedding = layers.Embedding(max_len, d_model)
-        elif mode == "sinusoidal":
-            self.pos_embedding = None
-        else:
-            raise ValueError(f"Unknown positional_encoding mode: {mode}")
+        self.max_len, self.d_model = max_len, d_model
+        self.pos_embedding = layers.Embedding(max_len, d_model)
+
+    def build(self, input_shape):
+        self.pos_embedding.build((self.max_len,))
 
     def call(self, x):
-        if self.mode == "learned":
-            positions = tf.range(self.max_len)
-            return x + self.pos_embedding(positions)
-        return x + self._sinusoidal_table()
+        return x + self.pos_embedding(tf.range(self.max_len))
 
-    def _sinusoidal_table(self):
-        positions = tf.range(self.max_len, dtype=tf.float32)[:, tf.newaxis]
-        dims = tf.range(self.d_model, dtype=tf.float32)[tf.newaxis, :]
-        angle_rates = 1.0 / tf.pow(
-            10000.0, (2 * (dims // 2)) / tf.cast(self.d_model, tf.float32)
-        )
-        angles = positions * angle_rates
-        return tf.where(
-            tf.cast(tf.range(self.d_model) % 2, tf.bool),
-            tf.cos(angles),
-            tf.sin(angles),
-        )  # (max_len, d_model), broadcasts over the batch dimension
+    def get_config(self):
+        cfg = super().get_config()
+        cfg.update({"max_len": self.max_len, "d_model": self.d_model})
+        return cfg
 
 
-class TransformerEncoderBlock(layers.Layer):
-    """One self-attention + feed-forward block with residual connections."""
+@keras.utils.register_keras_serializable(package="chess")
+class TiedEmbedding(layers.Layer):
+    """Embedding whose matrix doubles as the output projection.
 
-    def __init__(
-        self,
-        d_model,
-        num_heads,
-        ff_dim,
-        dropout_rate,
-        norm_placement,
-        activation_fn,
-        **kwargs,
-    ):
+    call(x, mode="embed")   : ids     (B, T)    -> vectors (B, T, d)
+    call(x, mode="project") : vectors (B, T, d) -> logits  (B, T, output_vocab)
+
+    `input_dim` exceeds `output_vocab` by one: the BOS row is embedded but
+    never predicted."""
+
+    def __init__(self, input_dim, d_model, output_vocab, **kwargs):
         super().__init__(**kwargs)
-        self.norm_placement = norm_placement
+        self.input_dim, self.d_model, self.output_vocab = input_dim, d_model, output_vocab
 
+    def build(self, input_shape):
+        self.embeddings = self.add_weight(name="embeddings",
+            shape=(self.input_dim, self.d_model), initializer="uniform", trainable=True)
+        self.output_bias = self.add_weight(name="output_bias",
+            shape=(self.output_vocab,), initializer="zeros", trainable=True)
+
+    def call(self, x, mode="embed"):
+        if mode == "embed":
+            return tf.gather(self.embeddings, x)
+        w = self.embeddings[: self.output_vocab]      # drop the BOS row
+        return tf.matmul(x, w, transpose_b=True) + self.output_bias
+
+    def get_config(self):
+        cfg = super().get_config()
+        cfg.update({"input_dim": self.input_dim, "d_model": self.d_model,
+                    "output_vocab": self.output_vocab})
+        return cfg
+
+
+@keras.utils.register_keras_serializable(package="chess")
+class Seq2SeqEncoderBlock(layers.Layer):
+    """Pre-norm bidirectional self-attention + FFN block."""
+
+    def __init__(self, d_model, num_heads, ff_dim, dropout_rate, activation_fn, **kwargs):
+        super().__init__(**kwargs)
+        self.cfg = dict(d_model=d_model, num_heads=num_heads, ff_dim=ff_dim,
+                        dropout_rate=dropout_rate, activation_fn=activation_fn)
         self.attention = layers.MultiHeadAttention(
-            num_heads=num_heads, key_dim=d_model // num_heads, dropout=dropout_rate
-        )
-        self.ffn = keras.Sequential(
-            [
-                layers.Dense(ff_dim, activation=activation_fn),
-                layers.Dense(d_model),
-            ]
-        )
-        self.norm1 = layers.LayerNormalization()
-        self.norm2 = layers.LayerNormalization()
-        self.dropout1 = layers.Dropout(dropout_rate)
-        self.dropout2 = layers.Dropout(dropout_rate)
+            num_heads=num_heads, key_dim=d_model // num_heads, dropout=dropout_rate)
+        self.ffn = keras.Sequential([layers.Dense(ff_dim, activation=activation_fn),
+                                     layers.Dense(d_model)])
+        self.norm1, self.norm2 = layers.LayerNormalization(), layers.LayerNormalization()
+        self.dropout1, self.dropout2 = layers.Dropout(dropout_rate), layers.Dropout(dropout_rate)
 
-    def call(self, x, attention_mask, training=False):
-        if self.norm_placement == "pre":
-            attn_in = self.norm1(x)
-            attn_out = self.attention(
-                attn_in, attn_in, attention_mask=attention_mask, training=training
-            )
-            x = x + self.dropout1(attn_out, training=training)
-
-            ffn_in = self.norm2(x)
-            ffn_out = self.ffn(ffn_in)
-            x = x + self.dropout2(ffn_out, training=training)
-        else:
-            attn_out = self.attention(
-                x, x, attention_mask=attention_mask, training=training
-            )
-            x = self.norm1(x + self.dropout1(attn_out, training=training))
-
-            ffn_out = self.ffn(x)
-            x = self.norm2(x + self.dropout2(ffn_out, training=training))
+    def call(self, x, attention_mask=None, training=False):
+        a = self.attention(self.norm1(x), self.norm1(x),
+                           attention_mask=attention_mask, training=training)
+        x = x + self.dropout1(a, training=training)
+        x = x + self.dropout2(self.ffn(self.norm2(x)), training=training)
         return x
 
+    def get_config(self):
+        cfg = super().get_config(); cfg.update(self.cfg); return cfg
 
 
+@keras.utils.register_keras_serializable(package="chess")
+class Seq2SeqDecoderBlock(layers.Layer):
+    """Pre-norm causal self-attention + cross-attention + FFN block.
 
-white_vocab_size = len(white_vectorizer.get_vocabulary())
-black_vocab_size = len(black_vectorizer.get_vocabulary())
-def build_model(
-    config: EncoderConfig = EncoderConfig()
-):
-    def build_padding_mask(token_ids):
-        """(B, T, T) mask: True where a key position may be attended to (non-pad)."""
-        keep = tf.not_equal(token_ids, PADDING_TOKEN)  # (B, T), True = real token
-        return keep[:, tf.newaxis, :]  # broadcasts over the query dimension
+    Self-attention is causal over black history (position i sees BOS and
+    black moves 1..i-1). Cross-attention sees the FULL white sequence — this
+    is where the white_{i+1} -> black_i reply signal enters."""
 
-    white_ids = keras.Input(shape=(MAX_LEN,), dtype="int32", name="white_ids")
-    x = layers.Embedding(white_vocab_size, config.d_model, name="white_embedding")(
-        white_ids
-    )
-    x = AddPositionalEncoding(
-        MAX_LEN,
-        config.d_model,
-        mode=config.positional_encoding,
-        name="position_encoding",
-    )(x)
-    x = layers.Dropout(config.dropout_rate)(x)
+    def __init__(self, d_model, num_heads, ff_dim, dropout_rate, activation_fn, **kwargs):
+        super().__init__(**kwargs)
+        self.cfg = dict(d_model=d_model, num_heads=num_heads, ff_dim=ff_dim,
+                        dropout_rate=dropout_rate, activation_fn=activation_fn)
+        self.self_attention = layers.MultiHeadAttention(
+            num_heads=num_heads, key_dim=d_model // num_heads, dropout=dropout_rate)
+        self.cross_attention = layers.MultiHeadAttention(
+            num_heads=num_heads, key_dim=d_model // num_heads, dropout=dropout_rate)
+        self.ffn = keras.Sequential([layers.Dense(ff_dim, activation=activation_fn),
+                                     layers.Dense(d_model)])
+        self.norm1 = layers.LayerNormalization()
+        self.norm2 = layers.LayerNormalization()
+        self.norm3 = layers.LayerNormalization()
+        self.dropout1 = layers.Dropout(dropout_rate)
+        self.dropout2 = layers.Dropout(dropout_rate)
+        self.dropout3 = layers.Dropout(dropout_rate)
 
-    attention_mask = layers.Lambda(build_padding_mask, name="padding_mask")(white_ids)
-    for i in range(config.num_layers):
-        x = TransformerEncoderBlock(
-            d_model=config.d_model,
-            num_heads=config.num_heads,
-            ff_dim=config.d_model * config.ff_mult,
-            dropout_rate=config.dropout_rate,
-            norm_placement=config.norm_placement,
-            activation_fn=config.activation_fn,
-            name=f"encoder_block_{i}",
-        )(x, attention_mask=attention_mask)
+    def call(self, x, enc_out, cross_attention_mask=None, training=False):
+        sa_in = self.norm1(x)
+        sa = self.self_attention(sa_in, sa_in, use_causal_mask=True, training=training)
+        x = x + self.dropout1(sa, training=training)
+        ca = self.cross_attention(self.norm2(x), enc_out,
+                                  attention_mask=cross_attention_mask, training=training)
+        x = x + self.dropout2(ca, training=training)
+        x = x + self.dropout3(self.ffn(self.norm3(x)), training=training)
+        return x
 
-    if config.head_type == "mlp":
-        x = layers.Dense(
-            config.d_model, activation=config.activation_fn, name="head_hidden"
-        )(x)
-    logits = layers.Dense(black_vocab_size, name="black_logits")(x)
+    def get_config(self):
+        cfg = super().get_config(); cfg.update(self.cfg); return cfg
 
-    return keras.Model(
-        inputs=white_ids, outputs=logits, name="white_to_black_transformer"
-    )
 
+def build_seq2seq_model(white_vocab_size, black_vocab_size,
+                        config: Seq2SeqConfig = Seq2SeqConfig(),
+                        param_budget=6_000_000):
+    """Returns (training_model, encoder_model, decoder_model, BOS_ID).
+
+    The three models SHARE layers (=> weights):
+      * training_model : [white_ids, black_in] -> logits   (teacher forcing)
+      * encoder_model  :  white_ids            -> enc_out  (run once per game)
+      * decoder_model  : [black_in, enc_out, white_ids] -> logits (AR steps
+                         over the cached encoder output)"""
+    c = config
+    BOS_ID = black_vocab_size  # one id past the vocabulary
+
+    white_embedding = layers.Embedding(white_vocab_size, c.d_model, name="white_embedding")
+    white_pos = LearnedPositionalEncoding(MAX_LEN, c.d_model, name="white_positions")
+    black_pos = LearnedPositionalEncoding(MAX_LEN, c.d_model, name="black_positions")
+    if c.tie_target_embedding:
+        black_embedding = TiedEmbedding(black_vocab_size + BOS_OFFSET, c.d_model,
+                                        output_vocab=black_vocab_size,
+                                        name="black_embedding_tied")
+        project = lambda h: black_embedding(h, mode="project")
+    else:
+        emb = layers.Embedding(black_vocab_size + BOS_OFFSET, c.d_model,
+                               name="black_embedding")
+        black_embedding = lambda x, mode="embed": emb(x)
+        project = layers.Dense(black_vocab_size, name="black_logits")
+
+    enc_blocks = [Seq2SeqEncoderBlock(c.d_model, c.num_heads, c.d_model * c.ff_mult,
+                                      c.dropout_rate, c.activation_fn,
+                                      name=f"encoder_block_{i}")
+                  for i in range(c.num_encoder_layers)]
+    dec_blocks = [Seq2SeqDecoderBlock(c.d_model, c.num_heads, c.d_model * c.ff_mult,
+                                      c.dropout_rate, c.activation_fn,
+                                      name=f"decoder_block_{i}")
+                  for i in range(c.num_decoder_layers)]
+    enc_final_norm = layers.LayerNormalization(name="encoder_final_norm")
+    dec_final_norm = layers.LayerNormalization(name="decoder_final_norm")
+    enc_dropout, dec_dropout = layers.Dropout(c.dropout_rate), layers.Dropout(c.dropout_rate)
+    enc_mask_layer = KeyPaddingMask(name="enc_padding_mask")
+    cross_mask_layer = KeyPaddingMask(name="cross_padding_mask")
+
+    def run_encoder(white_ids):
+        mask = enc_mask_layer(white_ids)
+        x = enc_dropout(white_pos(white_embedding(white_ids)))
+        for block in enc_blocks:
+            x = block(x, attention_mask=mask)
+        return enc_final_norm(x)
+
+    def run_decoder(black_in, enc_out, white_ids):
+        cross_mask = cross_mask_layer(white_ids)
+        y = dec_dropout(black_pos(black_embedding(black_in)))
+        for block in dec_blocks:
+            y = block(y, enc_out, cross_attention_mask=cross_mask)
+        return project(dec_final_norm(y))
+
+    # training model (teacher forcing)
+    white_ids_in = keras.Input(shape=(MAX_LEN,), dtype="int32", name="white_ids")
+    black_in_in = keras.Input(shape=(MAX_LEN,), dtype="int32", name="black_in")
+    training_model = keras.Model(
+        [white_ids_in, black_in_in],
+        run_decoder(black_in_in, run_encoder(white_ids_in), white_ids_in),
+        name="white_to_black_seq2seq")
+
+    # encoder-only sub-model (same layer objects => same weights)
+    white_ids_e = keras.Input(shape=(MAX_LEN,), dtype="int32", name="white_ids")
+    encoder_model = keras.Model(white_ids_e, run_encoder(white_ids_e),
+                                name="seq2seq_encoder")
+
+    # decoder over a cached encoder output
+    black_in_d = keras.Input(shape=(MAX_LEN,), dtype="int32", name="black_in")
+    enc_out_d = keras.Input(shape=(MAX_LEN, c.d_model), name="enc_out")
+    white_ids_d = keras.Input(shape=(MAX_LEN,), dtype="int32", name="white_ids")
+    decoder_model = keras.Model([black_in_d, enc_out_d, white_ids_d],
+                                run_decoder(black_in_d, enc_out_d, white_ids_d),
+                                name="seq2seq_decoder")
+
+    n_params = int(sum(np.prod(v.shape) for v in training_model.trainable_variables))
+    print(f"trainable params: {n_params:,}  (budget {param_budget:,})")
+    assert n_params < param_budget, (
+        f"{n_params:,} exceeds {param_budget:,} — reduce d_model / layers / "
+        f"ff_mult, or set tie_target_embedding=True")
+    return training_model, encoder_model, decoder_model, BOS_ID
+
+
+# seq2seq datasets: decoder input = BOS + right-shifted target (teacher forcing)
+def make_seq2seq_dataset(dataframe, bos_id, shuffle=True, batch_size=BATCH_SIZE):
+    ds = tf.data.Dataset.from_tensor_slices(
+        (dataframe["white"].values, dataframe["black"].values))
+    if shuffle:
+        ds = ds.shuffle(buffer_size=min(len(dataframe), 10000), seed=42)
+
+    def vectorize_batch(white_text, black_text):
+        x = white_vectorizer(white_text)                    # (B, MAX_LEN)
+        y = black_vectorizer(black_text)                    # (B, MAX_LEN)
+        bos = tf.fill([tf.shape(y)[0], 1], tf.cast(bos_id, y.dtype))
+        y_in = tf.concat([bos, y[:, :-1]], axis=1)          # BOS + shift right
+        return (x, y_in), y
+
+    return ds.batch(batch_size).map(vectorize_batch).prefetch(tf.data.AUTOTUNE)
