@@ -1,3 +1,4 @@
+import math
 from dataclasses import dataclass
 import tensorflow as tf
 import keras
@@ -21,6 +22,12 @@ class Seq2SeqConfig:
     # Tie decoder input embedding with the output projection (transpose).
     # Standard practice; needed to stay under 6M at d_model >= 160.
     tie_target_embedding: bool = True
+    # "learned": additive learned embedding added to the input, plain attention.
+    # "rope"   : no additive embedding; query/key rotated inside every
+    #            attention layer (encoder/decoder self-attn + cross-attn).
+    # "alibi"  : no additive embedding; a fixed per-head linear distance
+    #            penalty is added to the attention logits instead.
+    pos_encoding: Literal["learned", "rope", "alibi"] = "learned"
 
 
 @keras.utils.register_keras_serializable(package="chess")
@@ -51,6 +58,110 @@ class LearnedPositionalEncoding(layers.Layer):
         cfg = super().get_config()
         cfg.update({"max_len": self.max_len, "d_model": self.d_model})
         return cfg
+
+
+@keras.utils.register_keras_serializable(package="chess")
+class RotaryMultiHeadAttention(layers.MultiHeadAttention):
+    """MultiHeadAttention with RoPE applied to query/key instead of an
+    additive positional encoding.
+
+    Rotating query position m and key position n by an angle proportional
+    to their index makes their dot product depend only on (m - n), so no
+    position information needs to be added to the token embeddings."""
+
+    def __init__(self, *args, rope_max_wavelength=10000.0, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.rope_max_wavelength = rope_max_wavelength
+        if self._key_dim % 2 != 0:
+            raise ValueError(f"RoPE requires an even key_dim, got {self._key_dim}")
+
+    def _rotate(self, x):
+        # x: (B, T, N, H) projected per-head query/key
+        H, T = x.shape[-1], tf.shape(x)[1]
+        inv_freq = 1.0 / (self.rope_max_wavelength **
+                          (tf.range(0, H, 2, dtype="float32") / H))
+        angles = tf.einsum("t,d->td", tf.cast(tf.range(T), "float32"), inv_freq)  # (T, H/2)
+        cos = tf.concat([tf.cos(angles), tf.cos(angles)], axis=-1)[tf.newaxis, :, tf.newaxis, :]
+        sin = tf.concat([tf.sin(angles), tf.sin(angles)], axis=-1)[tf.newaxis, :, tf.newaxis, :]
+        x1, x2 = tf.split(x, 2, axis=-1)
+        rotated_half = tf.concat([-x2, x1], axis=-1)
+        return x * cos + rotated_half * sin
+
+    def _compute_attention(self, query, key, value, attention_mask=None, training=None,
+                           return_attention_scores=False, use_causal_mask=False):
+        return super()._compute_attention(
+            self._rotate(query), self._rotate(key), value, attention_mask,
+            training, return_attention_scores, use_causal_mask=use_causal_mask)
+
+    def get_config(self):
+        cfg = super().get_config()
+        cfg.update({"rope_max_wavelength": self.rope_max_wavelength})
+        return cfg
+
+
+@keras.utils.register_keras_serializable(package="chess")
+class ALiBiMultiHeadAttention(layers.MultiHeadAttention):
+    """MultiHeadAttention with ALiBi in place of an additive positional
+    encoding: a fixed, per-head linear penalty on query/key distance is
+    added to the attention logits before the softmax.
+
+    `causal=True` uses the backward-only distance (i - j), matching a
+    causal decoder self-attention layer; `causal=False` uses the symmetric
+    distance |i - j|, for bidirectional encoder self-attention and for
+    cross-attention (query and key come from different sequences)."""
+
+    def __init__(self, *args, causal=False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.causal = causal
+
+    @staticmethod
+    def _slopes(num_heads):
+        def powers_of_two_slopes(n):
+            start = 2.0 ** (-8.0 / n)
+            return [start * (start ** i) for i in range(n)]
+        if math.log2(num_heads).is_integer():
+            return powers_of_two_slopes(num_heads)
+        # non-power-of-2 head counts: interpolate per the ALiBi paper appendix.
+        lower = 2 ** math.floor(math.log2(num_heads))
+        extra = powers_of_two_slopes(2 * lower)[0::2][: num_heads - lower]
+        return powers_of_two_slopes(lower) + extra
+
+    def _bias(self, T, S):
+        q_pos = tf.cast(tf.range(T), "float32")[:, tf.newaxis]  # (T, 1)
+        k_pos = tf.cast(tf.range(S), "float32")[tf.newaxis, :]  # (1, S)
+        distance = (q_pos - k_pos) if self.causal else tf.abs(q_pos - k_pos)
+        slopes = tf.constant(self._slopes(self.num_heads), dtype="float32")
+        bias = -slopes[:, tf.newaxis, tf.newaxis] * distance[tf.newaxis, :, :]  # (N, T, S)
+        return bias[tf.newaxis, :, :, :]  # (1, N, T, S) broadcasts over batch
+
+    def _compute_attention(self, query, key, value, attention_mask=None, training=None,
+                           return_attention_scores=False, use_causal_mask=False):
+        if use_causal_mask:
+            causal_mask = self._compute_causal_mask(query, value)
+            attention_mask = (causal_mask if attention_mask is None else
+                              tf.logical_and(tf.cast(attention_mask, "bool"), causal_mask))
+        query = query * tf.cast(self._inverse_sqrt_key_dim, query.dtype)
+        attention_scores = tf.einsum(self._dot_product_equation, key, query)
+        attention_scores += self._bias(tf.shape(attention_scores)[-2], tf.shape(attention_scores)[-1])
+        attention_scores = self._masked_softmax(attention_scores, attention_mask)
+        final_scores = (self._dropout_layer(attention_scores, training=training)
+                        if self._dropout > 0.0 else attention_scores)
+        attention_output = tf.einsum(self._combine_equation, final_scores, value)
+        return attention_output, attention_scores
+
+    def get_config(self):
+        cfg = super().get_config()
+        cfg.update({"causal": self.causal})
+        return cfg
+
+
+def _make_attention(pos_encoding, num_heads, key_dim, dropout_rate, causal=False):
+    if pos_encoding == "rope":
+        return RotaryMultiHeadAttention(num_heads=num_heads, key_dim=key_dim, dropout=dropout_rate)
+    if pos_encoding == "alibi":
+        return ALiBiMultiHeadAttention(num_heads=num_heads, key_dim=key_dim,
+                                       dropout=dropout_rate, causal=causal)
+    return layers.MultiHeadAttention(num_heads=num_heads, key_dim=key_dim, dropout=dropout_rate)
 
 
 @keras.utils.register_keras_serializable(package="chess")
@@ -90,12 +201,14 @@ class TiedEmbedding(layers.Layer):
 class Seq2SeqEncoderBlock(layers.Layer):
     """Pre-norm bidirectional self-attention + FFN block."""
 
-    def __init__(self, d_model, num_heads, ff_dim, dropout_rate, activation_fn, **kwargs):
+    def __init__(self, d_model, num_heads, ff_dim, dropout_rate, activation_fn,
+                pos_encoding="learned", **kwargs):
         super().__init__(**kwargs)
         self.cfg = dict(d_model=d_model, num_heads=num_heads, ff_dim=ff_dim,
-                        dropout_rate=dropout_rate, activation_fn=activation_fn)
-        self.attention = layers.MultiHeadAttention(
-            num_heads=num_heads, key_dim=d_model // num_heads, dropout=dropout_rate)
+                        dropout_rate=dropout_rate, activation_fn=activation_fn,
+                        pos_encoding=pos_encoding)
+        self.attention = _make_attention(pos_encoding, num_heads, d_model // num_heads,
+                                         dropout_rate, causal=False)
         self.ffn = keras.Sequential([layers.Dense(ff_dim, activation=activation_fn),
                                      layers.Dense(d_model)])
         self.norm1, self.norm2 = layers.LayerNormalization(), layers.LayerNormalization()
@@ -120,14 +233,16 @@ class Seq2SeqDecoderBlock(layers.Layer):
     black moves 1..i-1). Cross-attention sees the FULL white sequence — this
     is where the white_{i+1} -> black_i reply signal enters."""
 
-    def __init__(self, d_model, num_heads, ff_dim, dropout_rate, activation_fn, **kwargs):
+    def __init__(self, d_model, num_heads, ff_dim, dropout_rate, activation_fn,
+                pos_encoding="learned", **kwargs):
         super().__init__(**kwargs)
         self.cfg = dict(d_model=d_model, num_heads=num_heads, ff_dim=ff_dim,
-                        dropout_rate=dropout_rate, activation_fn=activation_fn)
-        self.self_attention = layers.MultiHeadAttention(
-            num_heads=num_heads, key_dim=d_model // num_heads, dropout=dropout_rate)
-        self.cross_attention = layers.MultiHeadAttention(
-            num_heads=num_heads, key_dim=d_model // num_heads, dropout=dropout_rate)
+                        dropout_rate=dropout_rate, activation_fn=activation_fn,
+                        pos_encoding=pos_encoding)
+        self.self_attention = _make_attention(pos_encoding, num_heads, d_model // num_heads,
+                                              dropout_rate, causal=True)
+        self.cross_attention = _make_attention(pos_encoding, num_heads, d_model // num_heads,
+                                               dropout_rate, causal=False)
         self.ffn = keras.Sequential([layers.Dense(ff_dim, activation=activation_fn),
                                      layers.Dense(d_model)])
         self.norm1 = layers.LayerNormalization()
@@ -165,8 +280,13 @@ def build_seq2seq_model(white_vocab_size, black_vocab_size,
     BOS_ID = black_vocab_size  # one id past the vocabulary
 
     white_embedding = layers.Embedding(white_vocab_size, c.d_model, name="white_embedding")
-    white_pos = LearnedPositionalEncoding(MAX_LEN, c.d_model, name="white_positions")
-    black_pos = LearnedPositionalEncoding(MAX_LEN, c.d_model, name="black_positions")
+    if c.pos_encoding == "learned":
+        white_pos = LearnedPositionalEncoding(MAX_LEN, c.d_model, name="white_positions")
+        black_pos = LearnedPositionalEncoding(MAX_LEN, c.d_model, name="black_positions")
+    else:
+        # rope/alibi inject position inside attention instead of additively here.
+        white_pos = layers.Identity(name="white_positions")
+        black_pos = layers.Identity(name="black_positions")
     if c.tie_target_embedding:
         black_embedding = TiedEmbedding(black_vocab_size + BOS_OFFSET, c.d_model,
                                         output_vocab=black_vocab_size,
@@ -179,11 +299,11 @@ def build_seq2seq_model(white_vocab_size, black_vocab_size,
         project = layers.Dense(black_vocab_size, name="black_logits")
 
     enc_blocks = [Seq2SeqEncoderBlock(c.d_model, c.num_heads, c.d_model * c.ff_mult,
-                                      c.dropout_rate, c.activation_fn,
+                                      c.dropout_rate, c.activation_fn, c.pos_encoding,
                                       name=f"encoder_block_{i}")
                   for i in range(c.num_encoder_layers)]
     dec_blocks = [Seq2SeqDecoderBlock(c.d_model, c.num_heads, c.d_model * c.ff_mult,
-                                      c.dropout_rate, c.activation_fn,
+                                      c.dropout_rate, c.activation_fn, c.pos_encoding,
                                       name=f"decoder_block_{i}")
                   for i in range(c.num_decoder_layers)]
     enc_final_norm = layers.LayerNormalization(name="encoder_final_norm")
